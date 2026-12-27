@@ -1,0 +1,93 @@
+name: Atlas Dev25 and Launcher 0.3.5 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev25.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev25-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble and verify the locally built game and launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas25/old" "$RUNNER_TEMP/atlas25/new"
+          cd "$RUNNER_TEMP/atlas25"
+          for type in delta meta; do
+            for i in 00 01 02 03 04 05 06 07 08; do
+              gh api "repos/$GH_REPO/contents/publisher/dev25/$type-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> "$type.bin"
+            done
+          done
+          echo '1f2a0795c2bf3fec6b6e6337424f8f2a19a74c676cff5ed85318857ab813c992  delta.bin' | sha256sum -c
+          echo '40804351b2af67533ac7d6b824c3687989f4ed7d1e9a4c4eaaee48529d0a7546  meta.bin' | sha256sum -c
+          gh release download dev24 --dir old -p Atlas-Sandbox.exe -p WebView2Loader.dll -p third-party-notices.zip -p atlas-release.json
+          echo '14d65e6b10364b85b843a9126532ace368295fa51416a0f931df3d4348e6d90b  old/Atlas-Sandbox.exe' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'c637813961491a82af13b4eb5b9fd135c93de96b0226e0da1845df1007635bcc  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/{WebView2Loader.dll,third-party-notices.zip} new/
+          unzip -tq meta.bin
+          unzip -q meta.bin -d new
+          python3 - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          p=pathlib.Path('new')
+          fn=p/'atlas-release.json'
+          m=json.loads(fn.read_text())
+          previous=json.loads(pathlib.Path('old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.2-Dev25' and m['tag']=='dev25'
+          packs=[x for x in previous['files'] if not x['required']]
+          assert all(x.get('release') for x in packs) and len(packs)>=23
+          m['files']=[x for x in m['files'] if x['required']]+packs
+          for a in m['files']:
+              if a['required']:
+                  f=p/a['asset']
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          fn.write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          u=json.loads((p/'atlas-launcher-update.json').read_text()); exe=p/u['asset']
+          assert u['version']=='0.3.5' and u['schema']==1 and exe.name=='Atlas-Launcher-0.3.5-Windows-x64.exe'
+          assert exe.stat().st_size==u['size'] and hashlib.sha256(exe.read_bytes()).hexdigest()==u['sha256']
+          with zipfile.ZipFile(p/'Atlas-Launcher-0.3.5-Windows-x64.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.write(exe,'Atlas-Launcher.exe')
+              z.write(p/'atlas-versions.json','atlas-versions.json')
+              for f in (p/'Launcher-licenses').rglob('*'):
+                  if f.is_file(): z.write(f,f.relative_to(p))
+              z.writestr('README-Launcher.txt','Windows x64. Launch Atlas-Launcher.exe. Select the same game folder. Official release repository is configured. Unsigned alpha build.')
+          print('VERIFIED_REQUIRED='+str(sum(a['required'] for a in m['files'])))
+          print('PRESERVED_GEOPACKS='+str(len(packs)))
+          PY
+      - name: Upload game and launcher independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas25/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev24
+          if gh release view dev25 >/dev/null 2>&1; then
+            echo "Dev25 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          gh release create dev25 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.2 / Dev25' --notes 'Кандидат Dev25: кисть, ластик, группы значков, связи слоёв, доработка движения по дорогам и интерфейса. Windows x64; нативная проверка ещё нужна. Геопакеты сохранены. Данные overview-highways.geojson — ODbL 1.0, © OpenStreetMap contributors.'
+          gh release upload dev25 Atlas-Sandbox.exe WebView2Loader.dll LICENSES.md MAP-SOURCES.txt START-HERE.txt third-party-notices.zip atlas-release.json atlas-versions.json overview-highways.geojson REPORT-HQ-DEV25.md Atlas-Launcher-0.3.5-Windows-x64.zip
+          gh release upload launcher-stable Atlas-Launcher-0.3.5-Windows-x64.zip Atlas-Launcher-0.3.5-Windows-x64.exe
+          gh release upload launcher-stable atlas-versions.json --clobber
+          gh release upload launcher-stable atlas-launcher-update.json --clobber
+          gh release edit launcher-stable --title 'Atlas Launcher — 0.3.5' --notes 'Нижняя кнопка установки или запуска, контурный узор, улучшенный список карт. Нативный интерфейс требует проверки на Windows.' --latest=false
+          gh release edit dev25 --draft=false --latest
+          mkdir verified
+          gh release download dev25 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          gh release download launcher-stable --dir verified -p atlas-launcher-update.json -p Atlas-Launcher-0.3.5-Windows-x64.exe
+          cmp atlas-launcher-update.json verified/atlas-launcher-update.json
+          cmp Atlas-Launcher-0.3.5-Windows-x64.exe verified/Atlas-Launcher-0.3.5-Windows-x64.exe
+          test "$(gh release view --json tagName --jq .tagName)" = dev25
+          echo 'DEV25_AND_LAUNCHER_035_VERIFIED'
