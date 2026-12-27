@@ -1,0 +1,31 @@
+name: Publish Atlas Launcher 0.2.3
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/atlas-publish-launcher.yml'
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify and publish launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=Atlas-Launcher-0.2.3-Public-Windows-x64.zip
+          gh api "repos/$GH_REPO/contents/publisher/atlas-launcher-0.2.3.b64?ref=$GITHUB_SHA" --jq .content | base64 -d | base64 -d > "$file"
+          echo "7485fcea053a67ac01fbf09b3610e0a2eb88f579b0ee9ec3f30524bff539ad95  $file" | sha256sum -c
+          unzip -t "$file"
+          gh release view dev23 >/dev/null
+          if ! gh release view dev23 --json assets --jq '.assets[].name' | grep -Fxq "$file"; then
+            gh release upload dev23 "$file"
+          fi
+          mkdir check
+          gh release download dev23 -p "$file" -D check
+          cmp "$file" "check/$file"
+          echo 'PASS: launcher 0.2.3 release asset verified'
