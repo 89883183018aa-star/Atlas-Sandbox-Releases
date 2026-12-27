@@ -1,0 +1,119 @@
+name: Publish offline Atlas geopacks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/atlas-geopacks-2026-12.yml'
+permissions:
+  contents: write
+concurrency:
+  group: atlas-geopacks-2026-12
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE: https://build.protomaps.com/20261223.pmtiles
+    steps:
+      - name: Fetch pinned PMTiles CLI and coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas-geopacks"
+          cd "$RUNNER_TEMP/atlas-geopacks"
+          curl -fL --retry 2 --max-time 180 https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz -o cli.tar.gz
+          echo '3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f  cli.tar.gz' | sha256sum -c
+          tar xzf cli.tar.gz pmtiles
+          gh api "repos/$GH_REPO/contents/publisher/city-coverage.geojson?ref=$GITHUB_SHA" --jq .content | base64 -d > coverage.geojson
+          ./pmtiles show "$SOURCE" --header-json
+          gh release download dev23 -p atlas-release.json -D .
+          cp atlas-release.json original.json
+      - name: Extract and validate Europe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas-geopacks"
+          ./pmtiles extract "$SOURCE" europe-detail-z10.pmtiles --bbox=-25,34,45,72 --maxzoom=10 --download-threads=8
+          ./pmtiles verify europe-detail-z10.pmtiles
+          test "$(stat -c%s europe-detail-z10.pmtiles)" -lt 2000000000
+          ./pmtiles show europe-detail-z10.pmtiles --header-json
+      - name: Extract and validate previously catalogued packs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas-geopacks"
+          ./pmtiles extract "$SOURCE" world-detailed.pmtiles --maxzoom=8 --download-threads=8
+          ./pmtiles extract "$SOURCE" city-streets.pmtiles --region=coverage.geojson --minzoom=9 --maxzoom=14 --download-threads=8
+          ./pmtiles extract "$SOURCE" krasnodar-detail.pmtiles --bbox=38.82,44.94,39.23,45.18 --maxzoom=15
+          for f in *.pmtiles; do ./pmtiles verify "$f"; test "$(stat -c%s "$f")" -lt 2000000000; done
+          sha256sum *.pmtiles > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat > GEOPACK-LICENSES.txt <<'EOF'
+          Atlas Sandbox offline vector tile extracts.
+          Source: https://build.protomaps.com/20261223.pmtiles
+          Snapshot: 2026-12-23. Extractor: go-pmtiles v1.31.2.
+          Map data © OpenStreetMap contributors: https://www.openstreetmap.org/copyright
+          Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/
+          Basemap: Protomaps https://protomaps.com/ ; Natural Earth public domain.
+          Original vector tiles retained without altering feature geometry.
+          Europe: bbox -25,34,45,72, maxzoom 10 (not street-level everywhere, not all European Russia).
+          World: maxzoom 8. City zones: coverage.geojson, zooms 9–14. Krasnodar: bbox 38.82,44.94,39.23,45.18, maxzoom 15.
+          EOF
+      - name: Publish validated packs and update existing catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas-geopacks"
+          python3 - <<'PY'
+          import json, pathlib, hashlib
+          p=pathlib.Path('atlas-release.json')
+          m=json.loads(p.read_text())
+          assert m['tag']=='dev23'
+          items=m['files']
+          assert all(x['release']=='geopacks-2026-12' for x in items if not x['required'])
+          def update(x):
+              f=pathlib.Path(x['asset'])
+              h=hashlib.file_digest(f.open('rb'),'sha256').hexdigest()
+              if x.get('sha256') and x['sha256']!=h: print('Rebuilt pack digest differs:',f.name)
+              x.update(size=f.stat().st_size,sha256=h)
+          for x in items:
+              if not x['required']: update(x)
+          if not any(x['asset']=='europe-detail-z10.pmtiles' for x in items):
+              x=dict(target='geopacks/europe-detail-z10.pmtiles',asset='europe-detail-z10.pmtiles',label='Европа — подробная региональная карта (z10)',required=False,recommended=False,release='geopacks-2026-12')
+              update(x); items.append(x)
+          p.write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          PY
+          tag=geopacks-2026-12
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --latest=false --title 'Atlas Sandbox — offline geopacks' --notes 'OSM / Protomaps snapshot 2026-12-23. Optional offline packs. See licenses and SHA256SUMS.'
+          fi
+          for f in *.pmtiles SHA256SUMS.txt GEOPACK-LICENSES.txt coverage.geojson; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            existing="$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$f\") | .digest // empty")"
+            if [[ "$existing" != "$expected" ]]; then
+              if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$f"; then
+                echo "Existing asset differs; refusing overwrite: $f"; exit 1
+              fi
+              gh release upload "$tag" "$f"
+            fi
+            test "$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$f\") | .size")" = "$(stat -c%s "$f")"
+          done
+          gh release edit "$tag" --draft=false --latest=false
+          gh release view "$tag" --json url,assets
+          # Never publish catalog entries before the assets exist. Restore old catalog if replacement fails.
+          if ! gh release upload dev23 atlas-release.json --clobber; then
+            mkdir -p rollback; cp original.json rollback/atlas-release.json
+            gh release upload dev23 rollback/atlas-release.json --clobber
+            exit 1
+          fi
+          mkdir -p check
+          gh release download dev23 -p atlas-release.json -D check
+          if ! cmp atlas-release.json check/atlas-release.json; then
+            mkdir -p rollback; cp original.json rollback/atlas-release.json
+            gh release upload dev23 rollback/atlas-release.json --clobber
+            exit 1
+          fi
+          echo 'PASS: offline geopacks and launcher catalog published'
