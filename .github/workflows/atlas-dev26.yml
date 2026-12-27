@@ -1,0 +1,100 @@
+name: Atlas Dev26 and Launcher 0.3.8 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev26.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev26-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified existing binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas26/old" "$RUNNER_TEMP/atlas26/new"
+          cd "$RUNNER_TEMP/atlas26"
+          for i in 00 01 02 03 04 05 06 07 08 09 10; do
+            gh api "repos/$GH_REPO/contents/publisher/dev26/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+          done
+          for i in 00 01 02 03 04 05 06; do
+            gh api "repos/$GH_REPO/contents/publisher/dev26/meta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> meta.zip
+          done
+          echo '569fb5e81c089d2e5b5f8b120c3e3912617c5d0409eec5c77f3bb320a1749cb8  delta.bin' | sha256sum -c
+          echo '30111b8db993a50eebde0c2b3a31d867a73c02ddd5acfe303483ca97d27f0007  meta.zip' | sha256sum -c
+          gh release download dev25 --dir old -p Atlas-Sandbox.exe -p WebView2Loader.dll -p third-party-notices.zip -p atlas-release.json
+          gh release download launcher-stable --dir old -p atlas-versions.json -p atlas-launcher-update.json
+          echo 'c637813961491a82af13b4eb5b9fd135c93de96b0226e0da1845df1007635bcc  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo '233b5ebd86317ec8980092604df84b74bcedd9359b1f24218fe31a00ff4d2838  old/atlas-release.json' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'ba9b40d72f703925429753fa83174522d6503cd8ecd4b641f5b949958eab0200  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/{WebView2Loader.dll,third-party-notices.zip} new/
+          unzip -tq meta.zip
+          unzip -q meta.zip -d new
+          python3 - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          p=pathlib.Path('new'); old=pathlib.Path('old')
+          m=json.loads((p/'atlas-release.json').read_text())
+          previous=json.loads((old/'atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.3-Dev26' and m['tag']=='dev26'
+          packs=[x for x in previous['files'] if not x['required']]
+          assert len(packs)==23 and all(x.get('release') for x in packs)
+          assert [x for x in m['files'] if not x['required']]==packs
+          for a in m['files']:
+              if a['required']:
+                  f=p/a['asset']
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          u=json.loads((p/'atlas-launcher-update.json').read_text())
+          assert u['schema']==1 and u['version']=='0.3.8'
+          exe=p/u['asset']
+          assert exe.stat().st_size==u['size'] and hashlib.sha256(exe.read_bytes()).hexdigest()==u['sha256']
+          assert json.loads((old/'atlas-launcher-update.json').read_text())['version']=='0.3.5'
+          with zipfile.ZipFile(p/'Atlas-Launcher-0.3.8-Windows-x64.zip') as z:
+              assert z.testzip() is None
+              assert z.read('Atlas-Launcher.exe')==exe.read_bytes()
+          h=json.loads((old/'atlas-versions.json').read_text())
+          assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'28.12.2026','notes':['Стабилизация контуров, сглаживание кисти и геопривязок, приоритет ширины значок / группа / глобальная.','Светлая офлайн-карта, обработка границ геопакетов, масштаб до сотых. Тестовая сборка.']})
+          h['launcher'].insert(0,{'version':'0.3.8','date':'28.12.2026','notes':['Новый дизайн Ridge, шрифт Manrope, три вкладки, настройки и нижняя кнопка запуска.','Кеш проверки геопакетов, отдельное подтверждение загрузки. Нативный интерфейс требует проверки Windows.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          print('VERIFIED_REQUIRED='+str(sum(a['required'] for a in m['files'])))
+          print('PRESERVED_GEOPACKS='+str(len(packs)))
+          PY
+      - name: Publish independently and verify downloaded assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas26/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev25
+          if gh release view dev26 >/dev/null 2>&1; then
+            echo "Dev26 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          gh release create dev26 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.3 / Dev26' --notes 'Тестовая Windows x64 сборка. Стабилизация полигонов, масштаба и геопривязок, светлая офлайн-карта. Все 23 геопакета сохранены. Нативная проверка Windows и полная оптимизация ещё необходимы.'
+          gh release upload dev26 Atlas-Sandbox.exe WebView2Loader.dll LICENSES.md MAP-SOURCES.txt START-HERE.txt third-party-notices.zip atlas-release.json atlas-versions.json DEV26-REPORT.md
+          gh release upload launcher-stable Atlas-Launcher-0.3.8-Windows-x64.zip Atlas-Launcher-0.3.8-Windows-x64.exe
+          mkdir verified
+          gh release download dev26 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          gh release download launcher-stable --dir verified -p Atlas-Launcher-0.3.8-Windows-x64.exe -p Atlas-Launcher-0.3.8-Windows-x64.zip
+          cmp Atlas-Launcher-0.3.8-Windows-x64.exe verified/Atlas-Launcher-0.3.8-Windows-x64.exe
+          cmp Atlas-Launcher-0.3.8-Windows-x64.zip verified/Atlas-Launcher-0.3.8-Windows-x64.zip
+          gh release edit dev26 --draft=false --latest
+          gh release upload launcher-stable atlas-versions.json --clobber
+          gh release upload launcher-stable atlas-launcher-update.json --clobber
+          gh release edit launcher-stable --title 'Atlas Launcher — 0.3.8' --notes 'Новый дизайн Ridge, Manrope, три вкладки и настройки. Нативный интерфейс Windows требует проверки.' --latest=false
+          gh release download launcher-stable --dir verified -p atlas-launcher-update.json
+          cmp atlas-launcher-update.json verified/atlas-launcher-update.json
+          test "$(gh release view --json tagName --jq .tagName)" = dev26
+          echo 'DEV26_AND_LAUNCHER_038_VERIFIED'
