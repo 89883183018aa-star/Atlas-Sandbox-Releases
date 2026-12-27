@@ -1,0 +1,48 @@
+name: Atlas Launcher hotfix 0.3.2
+on:
+  push:
+    paths:
+      - '.github/workflows/atlas-launcher-032.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Advance independent channel after binary verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas-launcher"
+          cd "$RUNNER_TEMP/atlas-launcher"
+          gh api "repos/$GH_REPO/contents/publisher/launcher-032/launcher.zip.b64?ref=$GITHUB_SHA" --jq .content | base64 -d | base64 -d > Atlas-Launcher-0.3.2-Windows-x64.zip
+          echo '684c763483a77182fe90b1e1d7e5e09f85cd5e096ada2599479c6b3b3481206f  Atlas-Launcher-0.3.2-Windows-x64.zip' | sha256sum -c
+          unzip -tq Atlas-Launcher-0.3.2-Windows-x64.zip
+          unzip -p Atlas-Launcher-0.3.2-Windows-x64.zip Atlas-Launcher.exe > Atlas-Launcher-0.3.2-Windows-x64.exe
+          unzip -p Atlas-Launcher-0.3.2-Windows-x64.zip atlas-launcher-update.json > atlas-launcher-update.json
+          unzip -p Atlas-Launcher-0.3.2-Windows-x64.zip atlas-versions.json > atlas-versions.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          m=json.load(open('atlas-launcher-update.json'));p=pathlib.Path(m['asset'])
+          assert m['schema']==1 and m['version']=='0.3.2'
+          assert p.name=='Atlas-Launcher-0.3.2-Windows-x64.exe'
+          assert p.stat().st_size==m['size'] and hashlib.sha256(p.read_bytes()).hexdigest()==m['sha256']
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev24
+          gh release upload launcher-stable Atlas-Launcher-0.3.2-Windows-x64.zip Atlas-Launcher-0.3.2-Windows-x64.exe
+          gh release upload launcher-stable atlas-versions.json --clobber
+          gh release upload dev24 atlas-versions.json --clobber
+          gh release upload launcher-stable atlas-launcher-update.json --clobber
+          gh release edit launcher-stable --title 'Atlas Launcher — 0.3.2' --latest=false
+          gh release view launcher-stable --json tagName,isDraft,url,assets --jq '{tagName,isDraft,url,assets:[.assets[]|{name,size}]}'
+          mkdir verified
+          gh release download launcher-stable --dir verified -p atlas-launcher-update.json -p Atlas-Launcher-0.3.2-Windows-x64.exe
+          cmp atlas-launcher-update.json verified/atlas-launcher-update.json
+          cmp Atlas-Launcher-0.3.2-Windows-x64.exe verified/Atlas-Launcher-0.3.2-Windows-x64.exe
+          test "$(gh release view --json tagName --jq .tagName)" = dev24
+          echo "LAUNCHER_032_VERIFIED_GAME_DEV24_UNCHANGED"
