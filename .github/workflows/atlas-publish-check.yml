@@ -1,0 +1,33 @@
+name: Atlas publication smoke test
+
+# Deliberately isolated: never changes the current game release or latest download.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/atlas-publish-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify repository-scoped draft release upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="atlas-ci-check-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'Atlas publication test\nCommit: %s\nRun: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > atlas-ci-check.txt
+          gh release create "$tag" atlas-ci-check.txt \
+            --draft --latest=false --target "$GITHUB_SHA" \
+            --title "Atlas CI publication check (draft)" \
+            --notes "Automated test only. Does not replace Dev23 or its catalog."
+          gh release view "$tag" --json isDraft,assets,tagName \
+            --jq 'if .isDraft and ([.assets[].name] | index("atlas-ci-check.txt") != null) then "PASS: draft and asset verified" else error("Draft or test asset missing") end'
