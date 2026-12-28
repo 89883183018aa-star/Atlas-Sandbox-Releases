@@ -1,0 +1,83 @@
+name: Atlas Dev26.5 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev265.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev265-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified Windows build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas265/old" "$RUNNER_TEMP/atlas265/new"
+          cd "$RUNNER_TEMP/atlas265"
+          mkdir parts
+          printf '%s\n' 000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060 | xargs -P 8 -I '{}' bash -c 'set -euo pipefail; gh api "repos/$GH_REPO/contents/publisher/dev265/delta-000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060?ref=$GITHUB_SHA" --jq .content | base64 -d > "parts/delta-000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060"' _ '{}'
+          cat parts/delta-* > delta.bin
+          for i in 000; do
+            gh api "repos/$GH_REPO/contents/publisher/dev265/meta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> meta.zip
+          done
+          echo 'cfd046b22639c970556de8bed63833a7741f300b4d7b16c64cf07dc449a1db96  delta.bin' | sha256sum -c
+          echo '3f036eafe96e2cd31a0e21e7878a544da9b1aa3244cec498065f2b36fb6c8bf8  meta.zip' | sha256sum -c
+          gh release download dev26.4 --dir old -p Atlas-Sandbox.exe -p WebView2Loader.dll -p third-party-notices.zip -p atlas-release.json
+          gh release download launcher-stable --dir old -p atlas-versions.json
+          echo '703d550e172e437fcbd438883f87010bef4302893bb21c629ff5c2537fa7d27a  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo 'a79bd86a44ea9f37220c3f96152fe52c9d6822ed273486475480ab21ca92a38b  old/atlas-release.json' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'cd4c45f86367df03f9682cb96ae952392e1bbf3f72c16e5975b8e9c7e57dfbdd  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/{WebView2Loader.dll,third-party-notices.zip} new/
+          unzip -tq meta.zip
+          unzip -q meta.zip -d new
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          p=pathlib.Path('new'); old=pathlib.Path('old')
+          m=json.loads((p/'atlas-release.json').read_text())
+          previous=json.loads((old/'atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.6.1-Dev26.5' and m['tag']=='dev26.5'
+          packs=[x for x in previous['files'] if not x['required']]
+          assert len(packs)==23 and all(x.get('release') for x in packs)
+          assert [x for x in m['files'] if not x['required']]==packs
+          for a in m['files']:
+              if a['required']:
+                  f=p/a['asset']
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          h=json.loads((old/'atlas-versions.json').read_text())
+          assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'28.12.2026','notes':['Живое векторное рисование кистью и значком; настраиваемое сокращение вершин. Согласованные подробные границы областей и районов Украины; мировые данные ещё не полностью согласованы.','Тесты Chromium: движение значка, кисть, ластик, сохранение, Undo, 27 областей и 139 районов, объединение области и соседнего района. Windows x64 собран; нативная проверка требуется.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          print('VERIFIED_REQUIRED='+str(sum(a['required'] for a in m['files'])))
+          print('PRESERVED_GEOPACKS='+str(len(packs)))
+          PY
+      - name: Publish only after checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas265/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev26.4
+          if gh release view dev26.5 >/dev/null 2>&1; then
+            echo "Dev26.5 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          gh release create dev26.5 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.6.1 / Dev26.5' --notes-file DEV265-REPORT.md
+          gh release upload dev26.5 Atlas-Sandbox.exe WebView2Loader.dll LICENSES.md MAP-SOURCES.txt START-HERE.txt third-party-notices.zip atlas-release.json atlas-versions.json DEV265-REPORT.md
+          mkdir verified
+          gh release download dev26.5 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          gh release edit dev26.5 --draft=false --latest
+          gh release upload launcher-stable atlas-versions.json --clobber
+          test "$(gh release view --json tagName --jq .tagName)" = dev26.5
+          echo 'DEV265_VERIFIED'
