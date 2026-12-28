@@ -24,7 +24,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/atlas265/old" "$RUNNER_TEMP/atlas265/new"
           cd "$RUNNER_TEMP/atlas265"
           mkdir parts
-          printf '%s\n' 000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060 | xargs -P 8 -I '{}' bash -c 'set -euo pipefail; gh api "repos/$GH_REPO/contents/publisher/dev265/delta-000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060?ref=$GITHUB_SHA" --jq .content | base64 -d > "parts/delta-000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060"' _ '{}'
+          printf '%s\n' 000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 050 051 052 053 054 055 056 057 058 059 060 | xargs -P 8 -I '{}' bash -c 'set -euo pipefail; gh api "repos/$GH_REPO/contents/publisher/dev265/delta-$1?ref=$GITHUB_SHA" --jq .content | base64 -d > "parts/delta-$1"' _ '{}'
           cat parts/delta-* > delta.bin
           for i in 000; do
             gh api "repos/$GH_REPO/contents/publisher/dev265/meta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> meta.zip
