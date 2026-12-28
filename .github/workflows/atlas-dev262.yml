@@ -1,0 +1,83 @@
+name: Atlas Dev26.2 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev262.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev262-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified Windows build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas262/old" "$RUNNER_TEMP/atlas262/new"
+          cd "$RUNNER_TEMP/atlas262"
+          for i in 00 01 02 03 04 05 06 07 08; do
+            gh api "repos/$GH_REPO/contents/publisher/dev262/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+          done
+          for i in 00; do
+            gh api "repos/$GH_REPO/contents/publisher/dev262/meta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> meta.zip
+          done
+          echo '89284ec98c4d5baf818c201e908afe4b05706dabdf47cd5ad6d362f461683690  delta.bin' | sha256sum -c
+          echo '9385d26db170b1641f3bb0d84697edc38bc34efec633088882f16a70e824cd59  meta.zip' | sha256sum -c
+          gh release download dev26.1 --dir old -p Atlas-Sandbox.exe -p WebView2Loader.dll -p third-party-notices.zip -p atlas-release.json
+          gh release download launcher-stable --dir old -p atlas-versions.json
+          echo 'f8574341ee83b7c0e3d37f2d2b53a93b67f73353a9eb8428013ef891d845df19  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo 'cb58720856915f63adec12df9ee4fe938e4bf2c93959e072c4c2d97ad5e965a8  old/atlas-release.json' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'f8f25bcfb4371d7d2c115469c258f4ebb4928ca494993188d0e35e117dafd1ac  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/{WebView2Loader.dll,third-party-notices.zip} new/
+          unzip -tq meta.zip
+          unzip -q meta.zip -d new
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          p=pathlib.Path('new'); old=pathlib.Path('old')
+          m=json.loads((p/'atlas-release.json').read_text())
+          previous=json.loads((old/'atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.5-Dev26.2' and m['tag']=='dev26.2'
+          packs=[x for x in previous['files'] if not x['required']]
+          assert len(packs)==23 and all(x.get('release') for x in packs)
+          assert [x for x in m['files'] if not x['required']]==packs
+          for a in m['files']:
+              if a['required']:
+                  f=p/a['asset']
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          h=json.loads((old/'atlas-versions.json').read_text())
+          assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'28.12.2026','notes':['Живая закраска, настраиваемая оптимизация вершин, точная заливка без тайловых прямоугольников, более чёткие границы.','Тест 900 точек: 1271 → 76 вершин, проверка заливки на 5.9/6/6.25/9.43, ластик и Undo. Windows x64 собран; нативная проверка требуется.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          print('VERIFIED_REQUIRED='+str(sum(a['required'] for a in m['files'])))
+          print('PRESERVED_GEOPACKS='+str(len(packs)))
+          PY
+      - name: Publish only after checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas262/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev26.1
+          if gh release view dev26.2 >/dev/null 2>&1; then
+            echo "Dev26.2 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          gh release create dev26.2 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.5 / Dev26.2' --notes-file DEV262-REPORT.md
+          gh release upload dev26.2 Atlas-Sandbox.exe WebView2Loader.dll LICENSES.md MAP-SOURCES.txt START-HERE.txt third-party-notices.zip atlas-release.json atlas-versions.json DEV262-REPORT.md
+          mkdir verified
+          gh release download dev26.2 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          gh release edit dev26.2 --draft=false --latest
+          gh release upload launcher-stable atlas-versions.json --clobber
+          test "$(gh release view --json tagName --jq .tagName)" = dev26.2
+          echo 'DEV262_VERIFIED'
