@@ -1,0 +1,89 @@
+name: Atlas Dev30.6 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev306.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev306
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = dev305
+          if gh release view dev306 >/dev/null 2>&1; then echo 'Dev306 already exists; refusing to overwrite'; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/atlas306/"{old,new,candidate}; cd "$RUNNER_TEMP/atlas306"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev306/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001 002 003 004 005 006; do get chunk-$i >> exe.patch.zst; done
+          echo 'a6efe00b6d37faa708b08fce54312e00770f87ab391094be3fb4b797d381c80a  exe.patch.zst' | sha256sum -c
+          gh release download dev305 --dir old
+          echo 'a6acc7a467911d9f572aa697c04c435d3ab78a374d06d39e07e42032c571b8b0  old/Atlas-Sandbox.exe' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe exe.patch.zst -o new/Atlas-Sandbox.exe
+          echo '40868e7a3829ee41ca8d0a56103bb260bd2d792d9e146011e31e6d9ae0e5d8bf  new/Atlas-Sandbox.exe' | sha256sum -c
+          get DEV306-REPORT.md > new/DEV306-REPORT.md
+          get START-HERE.txt > new/START-HERE.txt
+          cp old/GEO_PACK_FORMAT.md old/KUBAN-GEODATA* old/OSM-SOURCE.sha256 old/LLVM-MinGW-LICENSE.txt new/
+          # Only replace the regional data after the dedicated job has produced
+          # verified assets. The game update can be installed regardless.
+          for attempt in $(seq 1 36); do
+            if gh release view kuban-data-dev306 --json assets --jq '.assets | length' 2>/dev/null | grep -qx 5; then
+              gh release download kuban-data-dev306 --dir candidate
+              (cd candidate && sha256sum -c KUBAN-GEODATA.sha256)
+              cp candidate/KUBAN-GEODATA* candidate/OSM-SOURCE.sha256 new/
+              touch new/GEODATA-READY
+              break
+            fi
+            sleep 10
+          done
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil,re
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.10.5-Dev30.5' and m['tag']=='dev305'
+          m.update(version='Alpha-0.2.10.6-Dev30.6',tag='dev306')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          ready=(p/'GEODATA-READY').exists()
+          for a in m['files']:
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or re.fullmatch(r'geopacks/[A-Za-z0-9._-]+\.pmtiles',target), target
+              a.pop('release',None)
+              f=p/a['asset']
+              old=pathlib.Path('../old')/a['asset']
+              assert old.stat().st_size==a['size'] and sha(old)==a['sha256'], old
+              if a['asset']=='Atlas-Sandbox.exe':assert sha(f)=='40868e7a3829ee41ca8d0a56103bb260bd2d792d9e146011e31e6d9ae0e5d8bf'
+              elif a['asset']=='START-HERE.txt':pass
+              elif ready and a['asset']=='atlas-v2-kuban-adygea-clipped-z13.pmtiles':
+                  shutil.copyfile(pathlib.Path('../candidate')/a['asset'],f)
+              else:shutil.copyfile(old,f)
+              a.update(size=f.stat().st_size,sha256=sha(f))
+          assert len(set(a['target'].lower() for a in m['files']))==len(m['files'])
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text())
+          note='Кубань: пересобраны отдельные границы населённых пунктов, муниципалитетов и застройки, без присвоения ближайшему городу.' if ready else 'Геоданные Кубани пока прежние: новая версия не прошла этап публикации.'
+          h['game'].insert(0,{'version':m['version'],'date':'30.12.2026','notes':['Отдельная подложка для каждой карты. Регион без мира; мир и регион совместно.','Понятные модули свойств; поиск геообъектов.','Старые сохранения не открываются, но не удаляются.',note,'Хронология — Alpha 0.3.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          with (p/'DEV306-REPORT.md').open('a',encoding='utf-8') as f:f.write('\n## Геопакет в этой публикации\n'+note+'\n')
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev305
+          if gh release view dev306 >/dev/null 2>&1; then exit 1; fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev306 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.10.6 / Dev30.6' --notes-file DEV306-REPORT.md
+          gh release upload dev306 "${assets[@]}" atlas-release.json atlas-versions.json DEV306-REPORT.md LLVM-MinGW-LICENSE.txt GEO_PACK_FORMAT.md KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          mkdir verified
+          gh release download dev306 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p LICENSES.md -p third-party-notices.zip -p 'atlas-v2-*.pmtiles'
+          for f in atlas-release.json Atlas-Sandbox.exe LICENSES.md third-party-notices.zip atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev306 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev306
+          echo DEV306_VERIFIED
