@@ -1,0 +1,76 @@
+name: Atlas Dev30 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev30.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev30-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Assemble verified Dev30 update
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas30/"{old,new}
+          cd "$RUNNER_TEMP/atlas30"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev30/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001 002 003 004 005 006 007 008 009 010 011 012; do get chunk-$i >> exe.zst; done
+          echo '07fcf8e509fd158b73136b615a68881aae822bb4b6cc66374e654b5baa1e3cf3  exe.zst' | sha256sum -c
+          get DEV30-REPORT.md > new/DEV30-REPORT.md
+          gh release download dev29 --dir old
+          echo '5fd16f5fe5307ea284c5445a9de997bbf6b09e651c1b3c58a276080fcf586e5b  old/atlas-release.json' | sha256sum -c
+          zstd -d exe.zst -o new/Atlas-Sandbox.exe
+          echo 'f442520bf46f26b8faffe3770f687b497bcb8a625b788f2b4f1d2ce0e7c3d221  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/GEO_PACK_FORMAT.md new/
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.9.0-Dev29' and m['tag']=='dev29'
+          m.update(version='Alpha-0.2.10.0-Dev30',tag='dev30')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              f=p/a['asset']
+              if a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size'] and sha(f)==a['sha256']
+              else:
+                  a.update(size=f.stat().st_size,sha256=sha(f))
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Настройки по категориям с поиском, персональные пресеты палитры и рабочего пространства.','Геопакеты и сохранения Dev29 без изменений.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas30/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev29
+          if gh release view dev30 >/dev/null 2>&1; then
+            echo "Dev30 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev30 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.10.0 / Dev30' --notes-file DEV30-REPORT.md
+          gh release upload dev30 "${assets[@]}" atlas-release.json atlas-versions.json DEV30-REPORT.md GEO_PACK_FORMAT.md
+          mkdir verified
+          gh release download dev30 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          for f in atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev30 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev30
+          echo 'DEV30_VERIFIED'
