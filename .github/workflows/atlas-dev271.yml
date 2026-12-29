@@ -1,0 +1,113 @@
+name: Atlas Dev27.1 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev271.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev271-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified Windows build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas271/old" "$RUNNER_TEMP/atlas271/new"
+          cd "$RUNNER_TEMP/atlas271"
+          for i in 000 001 002 003; do
+            gh api "repos/$GH_REPO/contents/publisher/dev271/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+            gh api "repos/$GH_REPO/contents/publisher/dev271/meta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> meta.zip
+          done
+          echo '833c5d82e27b4f7e5bd7fad6cfebffafce5186ac757d8e414e94775d6b8b8318  delta.bin' | sha256sum -c
+          echo 'c88f105f3342c12fb038426fd66cb04b8559fa2cc2cc6f6181a5e89c1216e3d3  meta.zip' | sha256sum -c
+          gh release download dev27 --dir old -p Atlas-Sandbox.exe -p WebView2Loader.dll -p third-party-notices.zip -p atlas-release.json -p atlas-versions.json
+          echo '82b32a2de15759c1241a67c887ac17ade61bba8323dc3cb6ad0b5a35b981fb16  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo '819588a2cf92609956d9a4e5fa7321813b6fe4cf531a7b07c91d219539a8003a  old/atlas-release.json' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'a7d80c3689f4957399e2baf199c8bc295734d28621a11355bcc41c61ff01b9d2  new/Atlas-Sandbox.exe' | sha256sum -c
+          cp old/{WebView2Loader.dll,third-party-notices.zip} new/
+          unzip -tq meta.zip
+          unzip -q meta.zip -d new
+      - name: Build detailed regional geopack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas271/new"
+          detail=8
+          route_detail=8
+          if python3 -m venv ../venv && ../venv/bin/pip install --disable-pip-version-check pmtiles==3.8.2 shapely==2.2.0 &&
+             curl --fail --location --retry 2 --max-time 60 'https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz' -o ../pmtiles.tar.gz &&
+             tar -xzf ../pmtiles.tar.gz -C .. pmtiles &&
+             timeout 300 ../pmtiles extract 'https://build.protomaps.com/20261223.pmtiles' ../regional.pmtiles --bbox=36.55,43.35,41.78,46.92 --minzoom=5 --maxzoom=12 --download-threads=8
+          then
+            for z in 12 11 10 9 8; do
+              if ATLAS_ROUTE_MAX_Z="$z" node pack27-roads.bundle.mjs ../regional.pmtiles kuban-adygea.json ../raw-geometry.json &&
+                 ../venv/bin/python pack271-clip.py ../raw-geometry.json ../regional-geometry.json &&
+                 node dev271-pack.mjs ../regional-geometry.json &&
+                 ../venv/bin/python pack27-build.py ../regional.pmtiles ../regional-geometry.json atlas-v2-kuban-adygea-z12.pmtiles
+              then
+                detail=12
+                route_detail="$z"
+                break
+              else
+                rm -f atlas-v2-kuban-adygea-z12.pmtiles
+              fi
+            done
+          fi
+          DETAIL="$detail" ROUTE_DETAIL="$route_detail" python3 - <<'PY'
+          import hashlib,json,pathlib,os
+          p=pathlib.Path('.')
+          z=int(os.environ['DETAIL']); rz=int(os.environ['ROUTE_DETAIL'])
+          m=json.loads((p/'atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.7.1-Dev27.1' and m['tag']=='dev27.1'
+          maps=[a for a in m['files'] if a['target'].startswith('geopacks/')]
+          assert len(maps)==1 and maps[0]['asset']=='atlas-v2-kuban-adygea-z8.pmtiles'
+          f=p/maps[0]['asset']
+          with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==maps[0]['sha256']
+          pack=p/f'atlas-v2-kuban-adygea-z{z}.pmtiles'
+          if z==12:
+              f.unlink()
+              a=maps[0]; a['target']='geopacks/'+pack.name;a['asset']=pack.name;a['label']=f'Краснодарский край и Адыгея — Atlas v2 · Z{z}';a['size']=pack.stat().st_size
+              with pack.open('rb') as r: a['sha256']=hashlib.file_digest(r,'sha256').hexdigest()
+          assert pack.stat().st_size>127
+          for a in m['files']:
+              f=p/a['asset']
+              assert a['required'] and f.stat().st_size==a['size']
+              with f.open('rb') as r: assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          with (p/'DEV271-REPORT.md').open('a') as f:f.write(f'\nРЕЛИЗ: подложка Z{z}, канонические дорожные линии Z{rz}, {pack.stat().st_size:,} байт. '+('CI: тесты полного пакета пройдены.\n' if z==12 else 'Резервная карта Z8, удалённое извлечение недоступно.\n'))
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':[f'Краснодарский край и Адыгея: самостоятельная офлайн-карта Atlas v2, подложка Z{z}, дорожные линии Z{rz}. Фон за пределами карты, без соседних регионов.','Категории геообъектов из метаданных карты, 53 района и округа, 44 контура застройки, 153 участка границ. Старые карты отключены, их файлы и сохранения не удалены.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          print('VERIFIED_DETAIL=',z,'ROUTE_DETAIL=',rz,'PACK_BYTES=',pack.stat().st_size)
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas271/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev27
+          if gh release view dev27.1 >/dev/null 2>&1; then
+            echo "Dev27.1 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev27.1 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.7.1 / Dev27.1' --notes-file DEV271-REPORT.md
+          gh release upload dev27.1 "${assets[@]}" atlas-release.json atlas-versions.json DEV271-REPORT.md
+          mkdir verified
+          gh release download dev27.1 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          for p in atlas-v2-*.pmtiles; do cmp "$p" "verified/$p"; done
+          gh release edit dev27.1 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.1
+          echo 'DEV271_VERIFIED'
