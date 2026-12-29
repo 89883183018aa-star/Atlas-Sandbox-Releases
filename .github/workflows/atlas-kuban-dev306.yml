@@ -1,0 +1,63 @@
+name: Atlas Dev30.6 settlement candidate
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-kuban-dev306.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  geodata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas306-geo/"{old,new}
+          cd "$RUNNER_TEMP/atlas306-geo"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev306-geo/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          get dev306-settlements.py > dev306-settlements.py
+          get dev306-settlements-test.py > dev306-settlements-test.py
+          python3 -m venv venv
+          venv/bin/pip install --disable-pip-version-check 'osmium>=4,<5' pmtiles==3.8.2 shapely==2.2.0
+          venv/bin/python dev306-settlements-test.py
+          gh release download dev305 --dir old -p atlas-release.json -p atlas-v2-kuban-adygea-clipped-z13.pmtiles
+          venv/bin/python - <<'PY'
+          import json,hashlib,pathlib
+          p=pathlib.Path('old')
+          m=json.loads((p/'atlas-release.json').read_text())
+          a=next(a for a in m['files'] if a['asset']=='atlas-v2-kuban-adygea-clipped-z13.pmtiles')
+          f=p/a['asset']
+          assert f.stat().st_size==a['size']
+          with f.open('rb') as r:assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          PY
+          curl -fL --retry 2 --max-time 240 https://download.geofabrik.de/russia/south-fed-district-latest.osm.pbf -o south.osm.pbf
+          sha256sum south.osm.pbf > new/OSM-SOURCE.sha256
+          package=atlas-v2-kuban-adygea-clipped-z13.pmtiles
+          venv/bin/python dev306-settlements.py "old/$package" south.osm.pbf "new/$package" new/KUBAN-GEODATA.json
+          venv/bin/python - <<'PY'
+          from pmtiles.reader import Reader,MmapSource
+          from shapely.geometry import shape
+          name='atlas-v2-kuban-adygea-clipped-z13.pmtiles';changed={'settlements','localities','municipalities'}
+          with open('old/'+name,'rb') as f,open('new/'+name,'rb') as g:
+              old=Reader(MmapSource(f)).metadata()['atlas'];new=Reader(MmapSource(g)).metadata()['atlas']
+              assert new['coverage']==old['coverage'] and new['routes']==old['routes'] and new['id']==old['id']
+              assert [a for a in new['features'] if a['properties']['kind'] not in changed]==[a for a in old['features'] if a['properties']['kind'] not in changed]
+              assert {'settlements','localities','municipalities'} <= {a['id'] for a in new['categories']}
+              for a in new['features']:
+                  if a['properties']['kind'] in changed: assert shape(a['geometry']).is_valid
+          PY
+          cat > new/KUBAN-GEODATA-LICENSE.md <<'TXT'
+          # Кубань и Адыгея — уточнение населённых пунктов
+          © OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright. Исходный публичный региональный экспорт Geofabrik: https://download.geofabrik.de/russia/south-fed-district-latest.osm.pbf; контрольная сумма исходного файла в OSM-SOURCE.sha256. Изменения: отдельные контуры застройки, явные place-границы, муниципальные образования. Без присвоения ближайшего населённого пункта и без дорисовывания границ. Обрезка покрытия, исключение явно размеченной сельхозземли, ограниченное топологическое упрощение. Контуры застройки не равны официальным границам населённых пунктов. Геоданные распространяются под ODbL; сохранены лицензии прежних границ, подложки и маршрутов.
+          TXT
+          cd new
+          sha256sum "$package" > KUBAN-GEODATA.sha256
+          if gh release view kuban-data-dev306 >/dev/null 2>&1; then echo 'Candidate exists'; exit 1; fi
+          gh release create kuban-data-dev306 --draft --latest=false --title 'Atlas — Kuban settlement data candidate Dev30.6' --notes-file KUBAN-GEODATA-LICENSE.md
+          gh release upload kuban-data-dev306 "$package" KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          echo KUBAN_DEV306_READY
