@@ -1,0 +1,65 @@
+name: Atlas Dev30.4 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev304.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas304/"{old,new}; cd "$RUNNER_TEMP/atlas304"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev304/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001 002 003 004 005 006 007 008 009 010 011 012 013; do get chunk-$i >> exe.zst; done
+          echo '7e2a06daeed697c063c5280b4eeddce32431c26a0e4bd41d4a536dcb1140d618  exe.zst' | sha256sum -c
+          zstd -d exe.zst -o new/Atlas-Sandbox.exe
+          echo 'f5d6833df45f0b8c3fdfc5bdbac63c9fbcfe01d26887d6757914f40afa8448a0  new/Atlas-Sandbox.exe' | sha256sum -c
+          get DEV304-REPORT.md > new/DEV304-REPORT.md
+          gh release download dev303 --dir old
+          cp old/GEO_PACK_FORMAT.md old/KUBAN-GEODATA* old/OSM-SOURCE.sha256 new/
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil,re
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.10.3-Dev30.3' and m['tag']=='dev303'
+          m.update(version='Alpha-0.2.10.4-Dev30.4',tag='dev304')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or re.fullmatch(r'geopacks/[A-Za-z0-9._-]+\.pmtiles',target), target
+              a.pop('release',None)
+              f=p/a['asset']
+              if a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size'] and sha(f)==a['sha256']
+              else:
+                  a.update(size=f.stat().st_size,sha256=sha(f))
+          assert any(a['target']=='LICENSES.md' and a['required'] for a in m['files'])
+          assert len(set(a['target'].lower() for a in m['files']))==len(m['files'])
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text())
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Модульная карточка свойств: независимые раскрываемые разделы, понятные стрелки и сохранение раскладки.','Геопакеты, алгоритмы геометрии и лаунчер не изменены.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev303
+          if gh release view dev304 >/dev/null 2>&1; then exit 1; fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev304 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.10.4 / Dev30.4' --notes-file DEV304-REPORT.md
+          gh release upload dev304 "${assets[@]}" atlas-release.json atlas-versions.json DEV304-REPORT.md GEO_PACK_FORMAT.md KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          mkdir verified
+          gh release download dev304 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p LICENSES.md -p 'atlas-v2-*.pmtiles'
+          for f in atlas-release.json Atlas-Sandbox.exe LICENSES.md atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev304 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev304
+          echo DEV304_VERIFIED
