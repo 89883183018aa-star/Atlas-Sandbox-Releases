@@ -1,0 +1,128 @@
+name: Atlas Dev27.3 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev273.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev273-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified Windows executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas273/"{base,old,new}
+          cd "$RUNNER_TEMP/atlas273"
+          for i in 000 001 002 003 004 005 006 007; do
+            gh api "repos/$GH_REPO/contents/publisher/dev273/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+          done
+          echo 'a9134aefe52875f6cb234c4430d06ee250ddac2cdb8bd466079ae2ece94afbe8  delta.bin' | sha256sum -c
+          for f in pack273-clip.py dev273-native-pack.py geopacks.rs DEV273-REPORT.md; do
+            gh api "repos/$GH_REPO/contents/publisher/dev273/$f?ref=$GITHUB_SHA" --jq .content | base64 -d > "new/$f"
+          done
+          gh release download dev27 --dir base -p Atlas-Sandbox.exe
+          gh release download dev27.2 --dir old
+          echo '82b32a2de15759c1241a67c887ac17ade61bba8323dc3cb6ad0b5a35b981fb16  base/Atlas-Sandbox.exe' | sha256sum -c
+          echo '0d439534bd8d01471c058bf16e3551c9a0ec905f8c140e96a16f2a271bd86e96  old/atlas-v2-kuban-adygea-z12.pmtiles' | sha256sum -c
+          echo '57318162ef10111aed5ce8c5d3179c08047c429413187ed4bc41620d37f47be2  old/atlas-release.json' | sha256sum -c
+          zstd -d --patch-from=base/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'd03aae793444f1536d73714b810ff67f9dc449d8b3a367d47a0e0c9b65e552d1  new/Atlas-Sandbox.exe' | sha256sum -c
+      - name: Produce and verify physically clipped regional map
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas273"
+          python3 -m venv venv
+          venv/bin/pip install --disable-pip-version-check pmtiles==3.8.2 shapely==2.2.0 mapbox-vector-tile==2.2.0
+          cd new
+          ../venv/bin/python - <<'PY'
+          import importlib.util
+          from shapely.geometry import box,LineString,Point
+          from shapely.prepared import prep
+          spec=importlib.util.spec_from_file_location('clip','pack273-clip.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          mask=box(0,0,10,10);p=prep(mask)
+          assert m.clipped_geometry(Point(12,5),mask,p) is None
+          assert m.clipped_geometry(LineString([(-5,5),(15,5)]),mask,p).equals(LineString([(0,5),(10,5)]))
+          assert m.clipped_geometry(box(-5,1,7,9),mask,p).equals(box(0,1,7,9))
+          import mapbox_vector_tile as vt, gzip
+          src=vt.encode([{'name':'roads','features':[{'geometry':'LINESTRING (-5 5, 15 5)','properties':{}}]},{'name':'places','features':[{'geometry':'POINT (12 3)','properties':{}}]}],default_options={'y_coord_down':True})
+          clipped=m.clip_tile(gzip.compress(src),box(0,0,10/4096,10/4096),True)
+          dec=vt.decode(gzip.decompress(clipped),default_options={'y_coord_down':True})
+          assert 'places' not in dec and len(dec['roads']['features'])==1
+          print('PASS MVT roundtrip, excludes exterior point and clips crossing line')
+          PY
+          old=../old/atlas-v2-kuban-adygea-z12.pmtiles
+          z=12
+          if curl --fail --location --retry 2 --max-time 60 'https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz' -o ../pmtiles.tar.gz &&
+             tar -xzf ../pmtiles.tar.gz -C .. pmtiles &&
+             timeout 480 ../pmtiles extract 'https://build.protomaps.com/20261223.pmtiles' ../regional.pmtiles --bbox=36.55,43.35,41.78,46.92 --minzoom=5 --maxzoom=13 --download-threads=8 &&
+             timeout 600 ../venv/bin/python pack273-clip.py ../regional.pmtiles "$old" atlas-v2-kuban-adygea-clipped-z13.pmtiles; then
+              z=13
+          else
+              rm -f atlas-v2-kuban-adygea-clipped-z13.pmtiles
+              ../venv/bin/python pack273-clip.py "$old" "$old" atlas-v2-kuban-adygea-clipped-z12.pmtiles
+          fi
+          pack="atlas-v2-kuban-adygea-clipped-z${z}.pmtiles"
+          ../venv/bin/python - "$pack" "$z" <<'PY'
+          import sys
+          from pmtiles.reader import Reader,MmapSource
+          with open(sys.argv[1],'rb') as f:
+              r=Reader(MmapSource(f));d=r.metadata()['atlas'];assert d['clipped'] is True
+              assert r.header()['max_zoom']==int(sys.argv[2])
+              assert len(d['features'])==252 and len(d['routes'])>0
+          PY
+          python3 dev273-native-pack.py "$pack" geopacks.rs
+          python3 - "$pack" "$z" <<'PY'
+          import json,hashlib,pathlib,shutil,sys
+          p=pathlib.Path('.');pack=p/sys.argv[1];z=int(sys.argv[2])
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.7.2-Dev27.2' and m['tag']=='dev27.2'
+          m.update(version='Alpha-0.2.7.3-Dev27.3',tag='dev27.3')
+          for a in m['files']:
+              f=p/a['asset']
+              if a['target'].startswith('geopacks/'):
+                  a.update(asset=pack.name,target='geopacks/'+pack.name,label=f'Краснодарский край и Адыгея — региональная карта Z{z}')
+                  f=pack
+              elif a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r:assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+              a['size']=f.stat().st_size
+              with f.open('rb') as r:a['sha256']=hashlib.file_digest(r,'sha256').hexdigest()
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          with (p/'DEV273-REPORT.md').open('a') as f:f.write(f'\nCI: физическая обрезка Z{z}, {pack.stat().st_size:,} байт; геообъекты и маршруты прежнего архива; нативная проверка чтения пройдена. '+('Детальность повышена с Z12 до Z13.' if z==13 else 'Извлечение Z13 не удалось; надёжно обрезана существующая Z12.')+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':[f'Региональная карта Z{z} без тайлов соседних территорий. Постоянный фон Atlas Sandbox.','Настройки масштаба отдельно для каждой карты; стабилизация географических границ при масштабировании.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas273/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.2
+          if gh release view dev27.3 >/dev/null 2>&1; then
+            echo "Dev27.3 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev27.3 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.7.3 / Dev27.3' --notes-file DEV273-REPORT.md
+          gh release upload dev27.3 "${assets[@]}" atlas-release.json atlas-versions.json DEV273-REPORT.md
+          mkdir verified
+          gh release download dev27.3 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          for f in atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev27.3 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.3
+          echo 'DEV273_VERIFIED'
