@@ -1,0 +1,85 @@
+name: Atlas Dev27.2 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev272.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev272-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reassemble verified Windows build and reuse exact map
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas272/old" "$RUNNER_TEMP/atlas272/new"
+          cd "$RUNNER_TEMP/atlas272"
+          for i in 000 001 002; do
+            gh api "repos/$GH_REPO/contents/publisher/dev272/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+          done
+          gh api "repos/$GH_REPO/contents/publisher/dev272/meta-000?ref=$GITHUB_SHA" --jq .content | base64 -d > meta.zip
+          echo 'd38b964f49044b856c140af66dff77408776f474068224bdbbaa83ab728caa92  delta.bin' | sha256sum -c
+          echo '2c44088f648827ea9d7f45e67bb7f9f2e02374b2d04c4cf6c09403aea69b7ac5  meta.zip' | sha256sum -c
+          gh release download dev27.1 --dir old
+          echo 'a7d80c3689f4957399e2baf199c8bc295734d28621a11355bcc41c61ff01b9d2  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo '8de74588cbe329e2779c0f70ad51ee9b68e016791d6922a3776b9efb879c660a  old/atlas-release.json' | sha256sum -c
+          echo '0d439534bd8d01471c058bf16e3551c9a0ec905f8c140e96a16f2a271bd86e96  old/atlas-v2-kuban-adygea-z12.pmtiles' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'b0b9ea1f1cf22db5950517bb33ce6772a87d0248efb2653d36fa6ad10b2305a0  new/Atlas-Sandbox.exe' | sha256sum -c
+          unzip -tq meta.zip
+          unzip -q meta.zip -d new
+          cd new
+          python3 dev272-native-pack.py ../old/atlas-v2-kuban-adygea-z12.pmtiles geopacks.rs
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.7.1-Dev27.1' and m['tag']=='dev27.1'
+          m.update(version='Alpha-0.2.7.2-Dev27.2',tag='dev27.2')
+          maps=[a for a in m['files'] if a['target'].startswith('geopacks/')]
+          assert len(maps)==1 and maps[0]['asset']=='atlas-v2-kuban-adygea-z12.pmtiles'
+          for a in m['files']:
+              f=p/a['asset']
+              if a['asset']=='Atlas-Sandbox.exe':
+                  a['size']=f.stat().st_size
+                  with f.open('rb') as r:a['sha256']=hashlib.file_digest(r,'sha256').hexdigest()
+              else:
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r:assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          with (p/'DEV272-REPORT.md').open('a') as f:f.write('\nCI: нативный тест обнаружения и диапазонов на исходном Z12-пакете (46 052 177 байт) пройден. SHA-256 карты и остальных ресурсов не изменены.\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Исправлен поиск геопакетов Atlas v2: Краснодарский край и Адыгея открываются автоматически.','Пакет Z12 не изменён; повторная загрузка установленной карты не требуется. Понятные сообщения при ошибках поиска и чтения.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas272/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.1
+          if gh release view dev27.2 >/dev/null 2>&1; then
+            echo "Dev27.2 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev27.2 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.7.2 / Dev27.2' --notes-file DEV272-REPORT.md
+          gh release upload dev27.2 "${assets[@]}" atlas-release.json atlas-versions.json DEV272-REPORT.md
+          mkdir verified
+          gh release download dev27.2 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          cmp atlas-v2-kuban-adygea-z12.pmtiles verified/atlas-v2-kuban-adygea-z12.pmtiles
+          gh release edit dev27.2 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.2
+          echo 'DEV272_VERIFIED'
