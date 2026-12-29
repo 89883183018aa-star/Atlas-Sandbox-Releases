@@ -1,0 +1,66 @@
+name: Atlas Dev30.3 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev303.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas303/"{old,new}; cd "$RUNNER_TEMP/atlas303"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev303/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001; do get chunk-$i >> patch.zst; done
+          echo '2ec286dfb9dd192eb0fbeabeb465f90aaad69e941731968108dc9fa955f6e04b  patch.zst' | sha256sum -c
+          gh release download dev302 --dir old
+          echo '391c9a899308dc5a7969ef7a7da141a146c9b78e1ee92b977e4ab3f36f423801  old/Atlas-Sandbox.exe' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe patch.zst -o new/Atlas-Sandbox.exe
+          echo '68e22700a49abc85e797baaf2caf086455bed0acb3a2b7481b6bb95eeb5c5b39  new/Atlas-Sandbox.exe' | sha256sum -c
+          get DEV303-REPORT.md > new/DEV303-REPORT.md
+          cp old/GEO_PACK_FORMAT.md old/KUBAN-GEODATA* old/OSM-SOURCE.sha256 new/
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil,re
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.10.2-Dev30.2' and m['tag']=='dev302'
+          m.update(version='Alpha-0.2.10.3-Dev30.3',tag='dev303')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or re.fullmatch(r'geopacks/[A-Za-z0-9._-]+\.pmtiles',target), target
+              a.pop('release',None)
+              f=p/a['asset']
+              if a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size'] and sha(f)==a['sha256']
+              else:
+                  a.update(size=f.stat().st_size,sha256=sha(f))
+          assert any(a['target']=='LICENSES.md' and a['required'] for a in m['files'])
+          assert len(set(a['target'].lower() for a in m['files']))==len(m['files'])
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text())
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Компактные раскрываемые свойства, перетаскивание и быстрая привязка значков.','Геопакеты и алгоритмы геометрии не изменены.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev302
+          if gh release view dev303 >/dev/null 2>&1; then exit 1; fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev303 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.10.3 / Dev30.3' --notes-file DEV303-REPORT.md
+          gh release upload dev303 "${assets[@]}" atlas-release.json atlas-versions.json DEV303-REPORT.md GEO_PACK_FORMAT.md KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          mkdir verified
+          gh release download dev303 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p LICENSES.md -p 'atlas-v2-*.pmtiles'
+          for f in atlas-release.json Atlas-Sandbox.exe LICENSES.md atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev303 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev303
+          echo DEV303_VERIFIED
