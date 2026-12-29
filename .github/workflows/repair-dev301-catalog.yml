@@ -1,0 +1,45 @@
+name: Repair Dev30.1 launcher compatibility
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/repair-dev301-catalog.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir old new
+          gh release download dev301 --dir old -p atlas-release.json -p LICENSES.md -p KUBAN-GEODATA-LICENSE.md
+          python3 - <<'PY'
+          import json,pathlib,hashlib
+          p=pathlib.Path('old')
+          m=json.loads((p/'atlas-release.json').read_text())
+          assert m['tag']=='dev301'
+          bad=[a for a in m['files'] if a['target']=='KUBAN-GEODATA-LICENSE.md']
+          assert len(bad)==1
+          m['files'].remove(bad[0])
+          f=pathlib.Path('new/LICENSES.md')
+          f.write_bytes((p/'LICENSES.md').read_bytes()+b'\n\n'+(p/'KUBAN-GEODATA-LICENSE.md').read_bytes())
+          for a in m['files']:
+              a.pop('release',None)
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or (target.startswith('geopacks/') and target.count('/')==1 and target.endswith('.pmtiles')),target
+              if target=='LICENSES.md':a.update(size=f.stat().st_size,sha256=hashlib.sha256(f.read_bytes()).hexdigest())
+          pathlib.Path('new/atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          print('COMPATIBLE',[(a['target'],a['sha256']) for a in m['files']])
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev301
+          gh release upload dev301 new/LICENSES.md new/atlas-release.json --clobber
+          mkdir verified
+          gh release download dev301 --dir verified -p LICENSES.md -p atlas-release.json
+          cmp new/LICENSES.md verified/LICENSES.md
+          cmp new/atlas-release.json verified/atlas-release.json
+          echo CATALOG_REPAIRED
