@@ -1,0 +1,72 @@
+name: Atlas Dev30.7 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev307.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev307
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = dev306
+          if gh release view dev307 >/dev/null 2>&1; then echo 'Dev307 already exists; refusing to overwrite'; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/atlas307/"{old,new,candidate}; cd "$RUNNER_TEMP/atlas307"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev307/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001 002 003 004; do get chunk-$i >> exe.patch.zst; done
+          echo '9b6fdb177699a9bb5a276e6d29b94b7db1ec17ddb9bb0437bcf055531a5c5a15  exe.patch.zst' | sha256sum -c
+          gh release download dev306 --dir old
+          echo '40868e7a3829ee41ca8d0a56103bb260bd2d792d9e146011e31e6d9ae0e5d8bf  old/Atlas-Sandbox.exe' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe exe.patch.zst -o new/Atlas-Sandbox.exe
+          echo '584c3267957970a5a74d6abff55edac1b89268577237b5ab28e573478c754904  new/Atlas-Sandbox.exe' | sha256sum -c
+          get DEV307-REPORT.md > new/DEV307-REPORT.md
+          get START-HERE.txt > new/START-HERE.txt
+          cp old/GEO_PACK_FORMAT.md old/KUBAN-GEODATA* old/OSM-SOURCE.sha256 old/LLVM-MinGW-LICENSE.txt new/
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil,re
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.10.6-Dev30.6' and m['tag']=='dev306'
+          m.update(version='Alpha-0.3.0-Dev30.7',tag='dev307')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or re.fullmatch(r'geopacks/[A-Za-z0-9._-]+\.pmtiles',target), target
+              a.pop('release',None)
+              f=p/a['asset']
+              old=pathlib.Path('../old')/a['asset']
+              assert old.stat().st_size==a['size'] and sha(old)==a['sha256'], old
+              if a['asset']=='Atlas-Sandbox.exe':assert sha(f)=='584c3267957970a5a74d6abff55edac1b89268577237b5ab28e573478c754904'
+              elif a['asset']=='START-HERE.txt':pass
+              else:shutil.copyfile(old,f)
+              a.update(size=f.stat().st_size,sha256=sha(f))
+          assert len(set(a['target'].lower() for a in m['files']))==len(m['files'])
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text())
+          h['game'].insert(0,{'version':m['version'],'date':'30.12.2026','notes':['Хронология геометрии, цвета, свойств карты по датам и времени.','Свёрнутая карточка и четыре подвижных независимых модуля.','Скрытие списка объектов в слоях.','Лаунчер и геопакеты не изменены.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev306
+          if gh release view dev307 >/dev/null 2>&1; then exit 1; fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev307 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.3.0 / Dev30.7' --notes-file DEV307-REPORT.md
+          gh release upload dev307 "${assets[@]}" atlas-release.json atlas-versions.json DEV307-REPORT.md LLVM-MinGW-LICENSE.txt GEO_PACK_FORMAT.md KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          mkdir verified
+          gh release download dev307 --dir verified
+          for f in "${assets[@]}" atlas-release.json atlas-versions.json DEV307-REPORT.md; do cmp "$f" "verified/$f"; done
+          gh release edit dev307 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev307
+          echo DEV307_VERIFIED
