@@ -1,0 +1,79 @@
+name: Atlas Dev28 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev28.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev28-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Assemble verified Dev28 update
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas28/"{base,old,new}
+          cd "$RUNNER_TEMP/atlas28"
+          for i in 000 001 002 003 004 005 006 007; do
+            gh api "repos/$GH_REPO/contents/publisher/dev28/delta-$i?ref=$GITHUB_SHA" --jq .content | base64 -d >> delta.bin
+          done
+          echo '2f039d3a2526313d545ff4a235bcee1078f57e1e87d36631e5abee4a202364d8  delta.bin' | sha256sum -c
+          gh api "repos/$GH_REPO/contents/publisher/dev28/DEV28-REPORT.md?ref=$GITHUB_SHA" --jq .content | base64 -d > new/DEV28-REPORT.md
+          gh release download dev27 --dir base -p Atlas-Sandbox.exe
+          gh release download dev27.3 --dir old
+          echo '82b32a2de15759c1241a67c887ac17ade61bba8323dc3cb6ad0b5a35b981fb16  base/Atlas-Sandbox.exe' | sha256sum -c
+          echo '03a14e8b1c7d37d03190170b77fae69ae6aa329c8572b191bed485908813dd7b  old/atlas-release.json' | sha256sum -c
+          echo '53189bed0b2bd6452d45421770907e436e3f03960634c1f2001e94799f121496  old/atlas-v2-kuban-adygea-clipped-z13.pmtiles' | sha256sum -c
+          zstd -d --patch-from=base/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo '33635fa21b08b607674a92694b1c833f6fcb7989841210324f14b5acacf17222  new/Atlas-Sandbox.exe' | sha256sum -c
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.7.3-Dev27.3' and m['tag']=='dev27.3'
+          m.update(version='Alpha-0.2.8.0-Dev28',tag='dev28')
+          for a in m['files']:
+              f=p/a['asset']
+              if a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size']
+                  with f.open('rb') as r:assert hashlib.file_digest(r,'sha256').hexdigest()==a['sha256']
+              else:
+                  a['size']=f.stat().st_size
+                  with f.open('rb') as r:a['sha256']=hashlib.file_digest(r,'sha256').hexdigest()
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Траектории значков: часы, минуты, контрольные точки, остановки, свободное движение и привязка к доступной сети.','Обратимый просмотр хронологии с закраской при прибытии. Геопакет и лаунчер без изменений.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas28/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev27.3
+          if gh release view dev28 >/dev/null 2>&1; then
+            echo "Dev28 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev28 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.8.0 / Dev28' --notes-file DEV28-REPORT.md
+          gh release upload dev28 "${assets[@]}" atlas-release.json atlas-versions.json DEV28-REPORT.md
+          mkdir verified
+          gh release download dev28 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          for f in atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev28 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev28
+          echo 'DEV28_VERIFIED'
