@@ -1,0 +1,79 @@
+name: Atlas Dev30.5 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev305.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = dev304
+          if gh release view dev305 >/dev/null 2>&1; then echo 'Dev305 already exists; refusing to overwrite'; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/atlas305/"{old,new}; cd "$RUNNER_TEMP/atlas305"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev305/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001 002 003 004 005 006 007 008 009 010 011; do get chunk-$i >> exe.zst; done
+          echo '9adea202e989852fece8a026e85ac366dea25df8c7e4e1467ffd12eecca3c489  exe.zst' | sha256sum -c
+          zstd -d exe.zst -o new/Atlas-Sandbox.exe
+          echo 'a6acc7a467911d9f572aa697c04c435d3ab78a374d06d39e07e42032c571b8b0  new/Atlas-Sandbox.exe' | sha256sum -c
+          get DEV305-REPORT.md > new/DEV305-REPORT.md
+          get START-HERE.txt > new/START-HERE.txt
+          get LLVM-MinGW-LICENSE.txt > new/LLVM-MinGW-LICENSE.txt
+          gh release download dev304 --dir old
+          cp old/GEO_PACK_FORMAT.md old/KUBAN-GEODATA* old/OSM-SOURCE.sha256 new/
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil,re,zipfile
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.10.4-Dev30.4' and m['tag']=='dev304'
+          m.update(version='Alpha-0.2.10.5-Dev30.5',tag='dev305')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              target=a['target']
+              assert target in ('Atlas-Sandbox.exe','WebView2Loader.dll','LICENSES.md','MAP-SOURCES.txt','START-HERE.txt','third-party-notices.zip') or re.fullmatch(r'geopacks/[A-Za-z0-9._-]+\.pmtiles',target), target
+              a.pop('release',None)
+              f=p/a['asset']
+              old=pathlib.Path('../old')/a['asset']
+              assert old.stat().st_size==a['size'] and sha(old)==a['sha256'], old
+              if a['asset'] not in ('Atlas-Sandbox.exe','START-HERE.txt'):
+                  shutil.copyfile(old,f)
+              if a['asset']=='Atlas-Sandbox.exe':
+                  assert sha(f)=='a6acc7a467911d9f572aa697c04c435d3ab78a374d06d39e07e42032c571b8b0'
+              elif a['asset']=='LICENSES.md':
+                  with f.open('a',encoding='utf-8') as out:
+                      out.write('\n## Dev30.5 Windows cross-compilation\nLLVM-MinGW 20261215 and GCC MinGW runtime libraries 14.2.0 were used. LLVM-MinGW license is included in third-party-notices.zip and separately as LLVM-MinGW-LICENSE.txt. GCC runtime exception: https://www.gnu.org/licenses/gcc-exception-3.1.html ; source: https://gcc.gnu.org/releases.html .\n')
+              elif a['asset']=='third-party-notices.zip':
+                  with zipfile.ZipFile(f,'a',compression=zipfile.ZIP_DEFLATED) as z:
+                      z.write('LLVM-MinGW-LICENSE.txt','LLVM-MinGW-LICENSE.txt')
+                  with zipfile.ZipFile(f) as z:assert z.testzip() is None
+              a.update(size=f.stat().st_size,sha256=sha(f))
+          assert any(a['target']=='LICENSES.md' and a['required'] for a in m['files'])
+          assert len(set(a['target'].lower() for a in m['files']))==len(m['files'])
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text())
+          assert not any(e.get('version')==m['version'] for e in h['game'])
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Четыре независимых квадратных модуля свойств; сетка слоёв и объектов.','Двойной клик на полигоне больше не приближает карту.','Контуры застройки исключены из обычной подложки, точные геообъекты сохранены.','Хронология полигонов — Alpha 0.3.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+          test "$(gh release view --json tagName --jq .tagName)" = dev304
+          if gh release view dev305 >/dev/null 2>&1; then exit 1; fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev305 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.10.5 / Dev30.5' --notes-file DEV305-REPORT.md
+          gh release upload dev305 "${assets[@]}" atlas-release.json atlas-versions.json DEV305-REPORT.md LLVM-MinGW-LICENSE.txt GEO_PACK_FORMAT.md KUBAN-GEODATA.json KUBAN-GEODATA-LICENSE.md KUBAN-GEODATA.sha256 OSM-SOURCE.sha256
+          mkdir verified
+          gh release download dev305 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p LICENSES.md -p third-party-notices.zip -p 'atlas-v2-*.pmtiles'
+          for f in atlas-release.json Atlas-Sandbox.exe LICENSES.md third-party-notices.zip atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev305 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev305
+          echo DEV305_VERIFIED
