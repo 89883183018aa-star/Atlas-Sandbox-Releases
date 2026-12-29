@@ -1,0 +1,85 @@
+name: Atlas Dev29 publication
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-dev29.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: atlas-dev29-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Assemble verified Dev29 update and optional world
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atlas29/"{old,new}
+          cd "$RUNNER_TEMP/atlas29"
+          get() { gh api "repos/$GH_REPO/contents/publisher/dev29/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
+          for i in 000 001; do get delta-$i >> delta.bin; done
+          echo '8d0c868933111dca7c509d6a79950a521f7b20ea0918a4628299f6341e7e31e5  delta.bin' | sha256sum -c
+          for i in 000 001 002 003 004 005 006 007; do get earth-$i >> new/atlas-v2-earth-overview-clipped-z3.pmtiles; done
+          echo 'cf7b1d01b220b92f3778e83f9aec4c6fed7eb17054e30f6a9319f870a8122575  new/atlas-v2-earth-overview-clipped-z3.pmtiles' | sha256sum -c
+          get DEV29-REPORT.md > new/DEV29-REPORT.md
+          get GEO_PACK_FORMAT.md > new/GEO_PACK_FORMAT.md
+          get dev29-real-packs.cjs > verify.cjs
+          gh release download dev28 --dir old
+          echo '33635fa21b08b607674a92694b1c833f6fcb7989841210324f14b5acacf17222  old/Atlas-Sandbox.exe' | sha256sum -c
+          echo '3d2c51c8840d29ace74b64846d2ea91e2f977594af4faef675c5410326612342  old/atlas-release.json' | sha256sum -c
+          echo '53189bed0b2bd6452d45421770907e436e3f03960634c1f2001e94799f121496  old/atlas-v2-kuban-adygea-clipped-z13.pmtiles' | sha256sum -c
+          zstd -d --patch-from=old/Atlas-Sandbox.exe delta.bin -o new/Atlas-Sandbox.exe
+          echo 'fea9dfde8a6cc87e2c021f1fe5903a97200b9d4f4e18cfc95ec709542c1db005  new/Atlas-Sandbox.exe' | sha256sum -c
+          printf '\n## Проверка реальных пакетов перед публикацией\n' >> new/DEV29-REPORT.md
+          node verify.cjs new/atlas-v2-earth-overview-clipped-z3.pmtiles old/atlas-v2-kuban-adygea-clipped-z13.pmtiles | tee -a new/DEV29-REPORT.md
+          cd new
+          python3 - <<'PY'
+          import json,hashlib,pathlib,shutil
+          p=pathlib.Path('.')
+          m=json.loads(pathlib.Path('../old/atlas-release.json').read_text())
+          assert m['version']=='Alpha-0.2.8.0-Dev28' and m['tag']=='dev28'
+          m.update(version='Alpha-0.2.9.0-Dev29',tag='dev29')
+          def sha(f):
+              with f.open('rb') as r:return hashlib.file_digest(r,'sha256').hexdigest()
+          for a in m['files']:
+              f=p/a['asset']
+              if a['asset']!='Atlas-Sandbox.exe':
+                  shutil.copyfile(pathlib.Path('../old')/a['asset'],f)
+                  assert f.stat().st_size==a['size'] and sha(f)==a['sha256']
+              else:
+                  a.update(size=f.stat().st_size,sha256=sha(f))
+          f=p/'atlas-v2-earth-overview-clipped-z3.pmtiles'
+          m['files'].append(dict(asset=f.name,target='geopacks/'+f.name,label='Земля — обзор Z3 (необязательно)',size=f.stat().st_size,sha256=sha(f),required=False,recommended=False))
+          (p/'atlas-release.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          h=json.loads(pathlib.Path('../old/atlas-versions.json').read_text());assert h['schema']==1
+          h['game'].insert(0,{'version':m['version'],'date':'29.12.2026','notes':['Независимые миры и региональные геопакеты с выбором приоритета. Государства, провинции, города из самих пакетов.','Новый необязательный обзор Земли Z3. Краснодарский край и Адыгея неизменны.','Улучшение дорожных маршрутов, кисти, вершин и перемотки хронологии.']})
+          (p/'atlas-versions.json').write_text(json.dumps(h,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Publish only verified files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/atlas29/new"
+          test "$(gh release view --json tagName --jq .tagName)" = dev28
+          if gh release view dev29 >/dev/null 2>&1; then
+            echo "Dev29 already exists; refusing automatic replacement."
+            exit 1
+          fi
+          mapfile -t assets < <(python3 -c 'import json;print("\n".join(a["asset"] for a in json.load(open("atlas-release.json"))["files"]))')
+          gh release create dev29 --draft --latest=false --title 'Atlas Sandbox — Alpha 0.2.9.0 / Dev29' --notes-file DEV29-REPORT.md
+          gh release upload dev29 "${assets[@]}" atlas-release.json atlas-versions.json DEV29-REPORT.md GEO_PACK_FORMAT.md
+          mkdir verified
+          gh release download dev29 --dir verified -p atlas-release.json -p Atlas-Sandbox.exe -p 'atlas-v2-*.pmtiles'
+          cmp atlas-release.json verified/atlas-release.json
+          cmp Atlas-Sandbox.exe verified/Atlas-Sandbox.exe
+          for f in atlas-v2-*.pmtiles; do cmp "$f" "verified/$f"; done
+          gh release edit dev29 --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = dev29
+          echo 'DEV29_VERIFIED'
