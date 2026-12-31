@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           test "$(gh release view --json tagName --jq .tagName)" = dev33
           if gh release view dev33.1 >/dev/null 2>&1; then echo 'Dev33.1 already exists; refusing to overwrite'; exit 1; fi
-          mkdir -p "$RUNNER_TEMP/atlas331/"{old,new}; cd "$RUNNER_TEMP/atlas33"
+          mkdir -p "$RUNNER_TEMP/atlas331/"{old,new}; cd "$RUNNER_TEMP/atlas331"
           get() { gh api "repos/$GH_REPO/contents/publisher/dev331/$1?ref=$GITHUB_SHA" --jq .content | base64 -d; }
           for i in 000 001 002 003 004; do get chunk-$i >> exe.patch.zst; done
           echo '0a7002d6560b886cf7dab9052a7ea6598f6c888750b1fe649664d262c88c2d6f  exe.patch.zst' | sha256sum -c
